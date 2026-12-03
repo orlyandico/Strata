@@ -101,6 +101,7 @@ public:
     const std::string& str(const std::string& k) const { static const std::string e; auto it = strs_.find(k); return it == strs_.end() ? e : it->second; }
     const std::vector<double>& arr(const std::string& k) const { static const std::vector<double> e; auto it = arrs_.find(k); return it == arrs_.end() ? e : it->second; }
     size_t shards() const { return maps_.size(); }
+    const std::map<std::string, GgufTensor>& tensors() const { return tensors_; }
 
     // Ergo hyperparameters from the "ergo.*" keys; rope_theta keeps cfg's value (Ergo's config.json: 1e6) when the file
     // has no ergo.rope.freq_base: Firworks' IQ2_S has none, and llama.cpp then falls back to 10000.

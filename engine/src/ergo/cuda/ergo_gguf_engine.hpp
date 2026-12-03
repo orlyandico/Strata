@@ -6,7 +6,8 @@
 // The trunk (attention, shared experts, router, norms, dense layer 0, output head: ~13 GB at Q4_K / Q6_K) stays on the card;
 // the routed experts are read from the mapped GGUF (the page cache is the RAM tier) into a VRAM expert cache. Quantized
 // matrix x vector products use llama.cpp's vec_dot_*_q8_1 (engine/src/split/src/qdot.cuh), which run on sm_60 and newer:
-// Pascal included (dp4a on sm_61, emulated on sm_60).
+// Pascal included (dp4a on sm_61, emulated on sm_60). With several cards the layers are split so that each card keeps the
+// same share of its memory free for its own expert cache; only the hidden state (H floats) crosses between cards per token.
 #pragma once
 
 #include <cstdint>
@@ -20,15 +21,16 @@
 namespace strata::ergo {
 
 struct ErgoGgufOpts {
-    int      device_id       = 0;
+    std::vector<int> devices;            // CUDA devices to split the layers over (empty: every visible card)
     int      max_seq_len     = 4096;     // global-layer KV capacity
-    uint64_t expert_vram_mib = 0;        // 0: all VRAM left after the trunk, KV and scratch (minus reserve_mib)
-    uint64_t reserve_mib     = 768;
+    uint64_t expert_vram_mib = 0;        // per card; 0: all VRAM left after the trunk, KV and scratch (minus reserve_mib)
+    uint64_t reserve_mib     = 768;      // per card
     int      io_threads      = 8;        // parallel expert reads from the mapping
 };
 
 struct ErgoGgufStats {
     std::string device_name;
+    std::string split;                   // which layers each card holds
     int      sm = 0;
     double   trunk_gib = 0.0;
     int      cache_slots = 0;

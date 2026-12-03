@@ -56,7 +56,8 @@ void print_usage(const char* prog) {
         "  --expert-vram-mib <N>   cap on the VRAM expert cache (default: all VRAM left)\n"
         "  --io-threads <N>        parallel expert reads (default: 8)\n"
         "  --top <N>               print the N best tokens with log-probs at every generated position (default: 0)\n"
-        "  (also --tokens, --max-tokens, --dump-logits, --ctx (default 4096 here), --device)\n",
+        "  --devices <a,b,...>     cards to split the layers over (default: all visible; --device N picks one)\n"
+        "  (also --tokens, --max-tokens, --dump-logits, --ctx (default 4096 here))\n",
         prog);
 }
 
@@ -132,7 +133,7 @@ int run_self_test() {
 
 #ifdef STRATA_ERGO_GGUF
 int run_gguf(const std::string& path, const std::string& tokens_str, int max_tokens, const std::string& dump_path,
-             float rope_theta, int ctx, int device, uint64_t expert_vram_mib, int io_threads, int top_n) {
+             float rope_theta, int ctx, const std::string& devices, uint64_t expert_vram_mib, int io_threads, int top_n) {
     using namespace strata::ergo;
     ErgoGguf g;
     ErgoConfig cfg{};
@@ -150,7 +151,7 @@ int run_gguf(const std::string& path, const std::string& tokens_str, int max_tok
                 cfg.local_attention_window);
 
     ErgoGgufOpts o{};
-    o.device_id = device;
+    o.devices = parse_tokens(devices);
     o.max_seq_len = ctx;
     o.expert_vram_mib = expert_vram_mib;
     o.io_threads = io_threads;
@@ -162,8 +163,8 @@ int run_gguf(const std::string& path, const std::string& tokens_str, int max_tok
         return 1;
     }
     auto s = eng.stats();
-    std::printf("device %s (sm_%d): trunk %.2f GiB on the card, expert cache %d slots; load %.1f s\n", s.device_name.c_str(), s.sm,
-                s.trunk_gib, s.cache_slots, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    std::printf("cards %s (sm_%d+): trunk + KV %.2f GiB, %d expert slots; load %.1f s\n  %s\n", s.device_name.c_str(), s.sm,
+                s.trunk_gib, s.cache_slots, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), s.split.c_str());
 
     std::vector<int> prompt = parse_tokens(tokens_str);
     if (prompt.empty()) prompt.push_back(cfg.bos_token_id);
@@ -233,7 +234,8 @@ int main(int argc, char** argv) {
     float rope_theta_override = 0.0f;
     uint64_t expert_vram_mib = 0;
     int io_threads = 8, top_n = 0;
-    bool ctx_given = false;
+    bool ctx_given = false, device_given = false;
+    std::string devices_str;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -262,7 +264,8 @@ int main(int argc, char** argv) {
         else if (a == "--top") top_n = std::atoi(need("--top"));
         else if (a == "--lm-head-chunk") opts.lm_head_chunk = std::atoi(need("--lm-head-chunk"));
         else if (a == "--dense-ffn-chunk") opts.dense_ffn_chunk = std::atoi(need("--dense-ffn-chunk"));
-        else if (a == "--device") opts.device_id = std::atoi(need("--device"));
+        else if (a == "--device") { opts.device_id = std::atoi(need("--device")); device_given = true; }
+        else if (a == "--devices") devices_str = need("--devices");
         else if (a == "--cpu") opts.use_cpu = true;
         else if (a == "--kv-dtype") {
             const std::string v = need("--kv-dtype");
@@ -283,7 +286,8 @@ int main(int argc, char** argv) {
     if (!gguf_path.empty()) {
 #ifdef STRATA_ERGO_GGUF
         return run_gguf(gguf_path, tokens_str, max_tokens, dump_logits_path, rope_theta_override,
-                        ctx_given ? opts.max_seq_len : 4096, opts.device_id, expert_vram_mib, io_threads, top_n);
+                        ctx_given ? opts.max_seq_len : 4096,
+                        device_given ? std::to_string(opts.device_id) : devices_str, expert_vram_mib, io_threads, top_n);
 #else
         std::fprintf(stderr, "GGUF mode needs a CUDA build on Linux or macOS\n");
         return 1;
