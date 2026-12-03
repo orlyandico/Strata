@@ -4,6 +4,7 @@
 // engine/src/ergo/ergo_main.cpp - CLI entrypoint for `strata-ergo` (Amazon-FMR/Ergo 12 GB VRAM engine).
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +23,11 @@
 
 #ifdef STRATA_ERGO_ENABLE_CUDA
 #include "cuda/ergo_cuda_backend.hpp"
+#if !defined(_WIN32)
+#define STRATA_ERGO_GGUF 1
+#include "ergo_gguf.hpp"
+#include "cuda/ergo_gguf_engine.hpp"
+#endif
 #endif
 
 namespace {
@@ -43,7 +49,14 @@ void print_usage(const char* prog) {
         "  --lm-head-chunk <N>     Vocab rows per LM-head stream chunk (default: 32768)\n"
         "  --dense-ffn-chunk <N>   Intermediate rows per Layer-0 dense FFN chunk (default: 8192)\n"
         "  --device <N>            CUDA device index (default: 0)\n"
-        "  --cpu                   Force CPU reference engine\n",
+        "  --cpu                   Force CPU reference engine\n"
+        "GGUF mode (llama.cpp `ergo` GGUFs such as Firworks/Ergo-IQ2_S-GGUF; CUDA, sm_60 and newer):\n"
+        "  --gguf <first shard>    e.g. .../Ergo-IQ2_S-00001-of-00009.gguf (the other shards are found beside it)\n"
+        "  --rope-theta <f>        RoPE base (default: the file's ergo.rope.freq_base, else 1e6 as in Ergo's config.json)\n"
+        "  --expert-vram-mib <N>   cap on the VRAM expert cache (default: all VRAM left)\n"
+        "  --io-threads <N>        parallel expert reads (default: 8)\n"
+        "  --top <N>               print the N best tokens with log-probs at every generated position (default: 0)\n"
+        "  (also --tokens, --max-tokens, --dump-logits, --ctx (default 4096 here), --device)\n",
         prog);
 }
 
@@ -117,6 +130,92 @@ int run_self_test() {
     return 0;
 }
 
+#ifdef STRATA_ERGO_GGUF
+int run_gguf(const std::string& path, const std::string& tokens_str, int max_tokens, const std::string& dump_path,
+             float rope_theta, int ctx, int device, uint64_t expert_vram_mib, int io_threads, int top_n) {
+    using namespace strata::ergo;
+    ErgoGguf g;
+    ErgoConfig cfg{};
+    try {
+        g.open(path);
+        g.fill_config(cfg);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "GGUF: %s\n", e.what());
+        return 1;
+    }
+    if (rope_theta > 0.0f) cfg.rope_theta = rope_theta;
+    std::printf("Ergo GGUF: %zu shards, %d layers (%d dense), H=%d, %d experts top-%d, vocab %d, rope_theta %.0f%s, window %d\n",
+                g.shards(), cfg.num_hidden_layers, cfg.num_dense_blocks, cfg.hidden_size, cfg.num_experts, cfg.num_experts_per_tok,
+                cfg.vocab_size, static_cast<double>(cfg.rope_theta), g.has("ergo.rope.freq_base") ? "" : " (not in the file)",
+                cfg.local_attention_window);
+
+    ErgoGgufOpts o{};
+    o.device_id = device;
+    o.max_seq_len = ctx;
+    o.expert_vram_mib = expert_vram_mib;
+    o.io_threads = io_threads;
+    ErgoGgufCudaEngine eng;
+    std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!eng.init(g, cfg, o, err)) {
+        std::fprintf(stderr, "init failed: %s\n", err.c_str());
+        return 1;
+    }
+    auto s = eng.stats();
+    std::printf("device %s (sm_%d): trunk %.2f GiB on the card, expert cache %d slots; load %.1f s\n", s.device_name.c_str(), s.sm,
+                s.trunk_gib, s.cache_slots, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+
+    std::vector<int> prompt = parse_tokens(tokens_str);
+    if (prompt.empty()) prompt.push_back(cfg.bos_token_id);
+    std::vector<float> logits;
+    int pos = 0;
+    auto step = [&](int tok, const char* what) -> bool {
+        if (!eng.forward_token(tok, pos, logits, err)) {
+            std::fprintf(stderr, "forward failed at position %d: %s\n", pos, err.c_str());
+            return false;
+        }
+        const auto st = eng.stats();
+        std::printf("%s pos %d token %d: %.1f ms (expert reads %.1f ms), experts hit %llu / miss %llu\n", what, pos, tok, st.last_ms,
+                    st.last_io_ms, static_cast<unsigned long long>(st.last_hits), static_cast<unsigned long long>(st.last_misses));
+        std::fflush(stdout);
+        ++pos;
+        return true;
+    };
+    for (int t : prompt) if (!step(t, "prompt")) return 1;
+    std::vector<int> out;
+    for (int gi = 0; gi < max_tokens; ++gi) {
+        const int best = static_cast<int>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        if (top_n > 0) {
+            const float mx = logits[static_cast<size_t>(best)];
+            double z = 0.0;
+            for (float v : logits) z += std::exp(static_cast<double>(v - mx));
+            std::vector<int> idx(logits.size());
+            for (size_t i = 0; i < idx.size(); ++i) idx[i] = static_cast<int>(i);
+            std::partial_sort(idx.begin(), idx.begin() + top_n, idx.end(), [&](int a, int b) { return logits[static_cast<size_t>(a)] > logits[static_cast<size_t>(b)]; });
+            std::printf("top[%d]:", gi);
+            for (int k = 0; k < top_n; ++k) {
+                std::printf(" %d(%.3f)", idx[static_cast<size_t>(k)], static_cast<double>(logits[static_cast<size_t>(idx[static_cast<size_t>(k)])] - mx) - std::log(z));
+            }
+            std::printf("\n");
+        }
+        out.push_back(best);
+        std::printf("gen[%d]: token_id=%d\n", gi, best);
+        if (best == cfg.eos_token_id) break;
+        if (gi + 1 < max_tokens && !step(best, "gen")) return 1;
+    }
+    std::printf("generated:");
+    for (int t : out) std::printf(" %d", t);
+    s = eng.stats();
+    std::printf("\nexpert cache: %llu hits, %llu misses (%llu not cached)\n", static_cast<unsigned long long>(s.hits),
+                static_cast<unsigned long long>(s.misses), static_cast<unsigned long long>(s.bypass));
+    if (!dump_path.empty()) {
+        std::ofstream f(dump_path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(logits.data()), static_cast<std::streamsize>(logits.size() * sizeof(float)));
+    }
+    return 0;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -130,6 +229,11 @@ int main(int argc, char** argv) {
     std::string dump_logits_path;
     int max_tokens = 1;
     ErgoRuntimeOpts opts{};
+    std::string gguf_path;
+    float rope_theta_override = 0.0f;
+    uint64_t expert_vram_mib = 0;
+    int io_threads = 8, top_n = 0;
+    bool ctx_given = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -150,7 +254,12 @@ int main(int argc, char** argv) {
         else if (a == "--dump-logits") dump_logits_path = need("--dump-logits");
         else if (a == "--vram-budget-mib") opts.vram_budget_mib = static_cast<uint64_t>(std::strtoull(need("--vram-budget-mib"), nullptr, 10));
         else if (a == "--ram-budget-mib") opts.ram_budget_mib = static_cast<uint64_t>(std::strtoull(need("--ram-budget-mib"), nullptr, 10));
-        else if (a == "--ctx") opts.max_seq_len = std::atoi(need("--ctx"));
+        else if (a == "--ctx") { opts.max_seq_len = std::atoi(need("--ctx")); ctx_given = true; }
+        else if (a == "--gguf") gguf_path = need("--gguf");
+        else if (a == "--rope-theta") rope_theta_override = static_cast<float>(std::atof(need("--rope-theta")));
+        else if (a == "--expert-vram-mib") expert_vram_mib = std::strtoull(need("--expert-vram-mib"), nullptr, 10);
+        else if (a == "--io-threads") io_threads = std::atoi(need("--io-threads"));
+        else if (a == "--top") top_n = std::atoi(need("--top"));
         else if (a == "--lm-head-chunk") opts.lm_head_chunk = std::atoi(need("--lm-head-chunk"));
         else if (a == "--dense-ffn-chunk") opts.dense_ffn_chunk = std::atoi(need("--dense-ffn-chunk"));
         else if (a == "--device") opts.device_id = std::atoi(need("--device"));
@@ -169,6 +278,16 @@ int main(int argc, char** argv) {
 
     if (do_self_test) {
         return run_self_test();
+    }
+
+    if (!gguf_path.empty()) {
+#ifdef STRATA_ERGO_GGUF
+        return run_gguf(gguf_path, tokens_str, max_tokens, dump_logits_path, rope_theta_override,
+                        ctx_given ? opts.max_seq_len : 4096, opts.device_id, expert_vram_mib, io_threads, top_n);
+#else
+        std::fprintf(stderr, "GGUF mode needs a CUDA build on Linux or macOS\n");
+        return 1;
+#endif
     }
 
     ErgoConfig cfg{};

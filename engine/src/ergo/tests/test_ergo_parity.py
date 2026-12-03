@@ -121,7 +121,7 @@ def rmsnorm(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
     return (x * (1.0 / np.sqrt(ms + eps)).astype(np.float32)) * w
 
 
-def apply_rope_neox(x: np.ndarray, pos: int, theta: float) -> np.ndarray:
+def apply_rope_gptj(x: np.ndarray, pos: int, theta: float) -> np.ndarray:
     # x: [n_heads, head_dim]
     hd = x.shape[-1]
     half = hd // 2
@@ -130,9 +130,13 @@ def apply_rope_neox(x: np.ndarray, pos: int, theta: float) -> np.ndarray:
     ang = pos * freqs
     c = np.cos(ang).astype(np.float32)
     s = np.sin(ang).astype(np.float32)
-    x0 = x[..., :half]
-    x1 = x[..., half:]
-    return np.concatenate([x0 * c - x1 * s, x0 * s + x1 * c], axis=-1)
+    # Ergo rotates adjacent pairs (2i, 2i+1): the GPT-J layout (vLLM is_neox_style=False, llama.cpp ROPE_TYPE_NORM)
+    x0 = x[..., 0::2]
+    x1 = x[..., 1::2]
+    out = np.empty_like(x)
+    out[..., 0::2] = x0 * c - x1 * s
+    out[..., 1::2] = x0 * s + x1 * c
+    return out
 
 
 def residual_gate(branch: np.ndarray, post_norm_w: np.ndarray, res_w: np.ndarray, residual: np.ndarray, eps: float) -> np.ndarray:
@@ -295,8 +299,8 @@ def numpy_ergo_forward(cfg: dict, tensors: Dict[str, Tuple[str, np.ndarray]], to
 
             is_swa = ((il + 1) % every_n) != 0
             if is_swa:
-                q = apply_rope_neox(q, pos, theta)
-                k = apply_rope_neox(k, pos, theta)
+                q = apply_rope_gptj(q, pos, theta)
+                k = apply_rope_gptj(k, pos, theta)
 
             kv_k[il].append(k)
             kv_v[il].append(v)

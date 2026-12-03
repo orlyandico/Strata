@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Strata Contributors
+//
+// engine/src/ergo/cuda/ergo_gguf_engine.hpp - CUDA engine for Ergo GGUFs (llama.cpp's `ergo` tensors, e.g. Firworks IQ2_S).
+//
+// The trunk (attention, shared experts, router, norms, dense layer 0, output head: ~13 GB at Q4_K / Q6_K) stays on the card;
+// the routed experts are read from the mapped GGUF (the page cache is the RAM tier) into a VRAM expert cache. Quantized
+// matrix x vector products use llama.cpp's vec_dot_*_q8_1 (engine/src/split/src/qdot.cuh), which run on sm_60 and newer:
+// Pascal included (dp4a on sm_61, emulated on sm_60).
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "../ergo_config.hpp"
+#include "../ergo_gguf.hpp"
+
+namespace strata::ergo {
+
+struct ErgoGgufOpts {
+    int      device_id       = 0;
+    int      max_seq_len     = 4096;     // global-layer KV capacity
+    uint64_t expert_vram_mib = 0;        // 0: all VRAM left after the trunk, KV and scratch (minus reserve_mib)
+    uint64_t reserve_mib     = 768;
+    int      io_threads      = 8;        // parallel expert reads from the mapping
+};
+
+struct ErgoGgufStats {
+    std::string device_name;
+    int      sm = 0;
+    double   trunk_gib = 0.0;
+    int      cache_slots = 0;
+    uint64_t hits = 0, misses = 0, bypass = 0;   // bypass: a miss computed from the staging slot, not cached
+    double   last_ms = 0.0, last_io_ms = 0.0;
+    uint64_t last_hits = 0, last_misses = 0;
+};
+
+class ErgoGgufCudaEngine {
+public:
+    ErgoGgufCudaEngine();
+    ~ErgoGgufCudaEngine();
+    ErgoGgufCudaEngine(const ErgoGgufCudaEngine&) = delete;
+    ErgoGgufCudaEngine& operator=(const ErgoGgufCudaEngine&) = delete;
+
+    bool init(const ErgoGguf& g, const ErgoConfig& cfg, const ErgoGgufOpts& opts, std::string& err);
+    bool forward_token(int token_id, int pos, std::vector<float>& logits, std::string& err);
+    ErgoGgufStats stats() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace strata::ergo

@@ -36,17 +36,21 @@ if(STRATA_ENABLE_CUDA)
     elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
       set(STRATA_ERGO_CUDA_ARCHS "75;80;86;89;120")
     else()
-      set(STRATA_ERGO_CUDA_ARCHS "75;80;86;89")
+      set(STRATA_ERGO_CUDA_ARCHS "61;75;80;86;89")
     endif()
   endif()
 
-  add_library(strata_ergo_cuda STATIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/cuda/ergo_cuda_backend.cu"
-  )
+  set(STRATA_ERGO_CUDA_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/cuda/ergo_cuda_backend.cu")
+  if(NOT WIN32)
+    # GGUF mode: llama.cpp's quantized dots from the split engine (engine/src/split/src/qdot.cuh), sm_60 and newer
+    list(APPEND STRATA_ERGO_CUDA_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/cuda/ergo_gguf_engine.cu")
+  endif()
+  add_library(strata_ergo_cuda STATIC ${STRATA_ERGO_CUDA_SOURCES})
   target_include_directories(strata_ergo_cuda PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/cuda"
     "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
   )
   set_target_properties(strata_ergo_cuda PROPERTIES
     CUDA_STANDARD 20

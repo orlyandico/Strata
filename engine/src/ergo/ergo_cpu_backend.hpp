@@ -83,8 +83,8 @@ public:
             // 4. Conditional RoPE: ONLY on SWA layers; Global layers are NoPE!
             const bool is_swa = cfg_.is_swa_layer(il);
             if (is_swa) {
-                apply_rope_neox(q_ptr, NH, HD, pos, cfg_.rope_theta);
-                apply_rope_neox(k_ptr, NKV, HD, pos, cfg_.rope_theta);
+                apply_rope_gptj(q_ptr, NH, HD, pos, cfg_.rope_theta);
+                apply_rope_gptj(k_ptr, NKV, HD, pos, cfg_.rope_theta);
             }
 
             // 5. Write K, V to cache
@@ -270,8 +270,8 @@ private:
         rmsnorm(x, w, x, n, eps);
     }
 
-    // Standard NeoX / HuggingFace RoPE (half-split pairs: (d, d + head_dim/2)).
-    static void apply_rope_neox(float* v, int n_heads, int head_dim, int pos, float theta) noexcept {
+    // Ergo RoPE: adjacent pairs (2i, 2i+1), the GPT-J layout (vLLM is_neox_style=False, llama.cpp ROPE_TYPE_NORM).
+    static void apply_rope_gptj(float* v, int n_heads, int head_dim, int pos, float theta) noexcept {
         const int half = head_dim / 2;
         for (int h = 0; h < n_heads; ++h) {
             float* vh = v + h * head_dim;
@@ -280,10 +280,10 @@ private:
                 const double ang = static_cast<double>(pos) * freq;
                 const float c = static_cast<float>(std::cos(ang));
                 const float s = static_cast<float>(std::sin(ang));
-                const float x0 = vh[i];
-                const float x1 = vh[i + half];
-                vh[i]        = x0 * c - x1 * s;
-                vh[i + half] = x0 * s + x1 * c;
+                const float x0 = vh[2 * i];
+                const float x1 = vh[2 * i + 1];
+                vh[2 * i]     = x0 * c - x1 * s;
+                vh[2 * i + 1] = x0 * s + x1 * c;
             }
         }
     }

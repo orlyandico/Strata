@@ -15,6 +15,8 @@
 #include <cstdint>
 
 namespace strata::ergo::cuda {
+// internal linkage: the header is included by more than one .cu (ergo_cuda_backend.cu, ergo_gguf_engine.cu)
+namespace {
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     for (int off = 16; off > 0; off >>= 1) {
@@ -71,7 +73,8 @@ __global__ void k_rmsnorm_f32(const float* __restrict__ x,
     }
 }
 
-// 2. Per-head Q/K RMSNorm + optional NeoX RoPE (applied ONLY on SWA layers; Global layers are NoPE).
+// 2. Per-head Q/K RMSNorm + optional RoPE (applied ONLY on SWA layers; Global layers are NoPE). Ergo rotates adjacent
+//    pairs (2i, 2i+1), the GPT-J layout: vLLM's is_neox_style=False, llama.cpp's LLAMA_ROPE_TYPE_NORM.
 // Grid: (n_heads), Block: 128 (or head_dim <= 256).
 __global__ void k_head_rmsnorm_rope_f32(float* __restrict__ vec,
                                         const float* __restrict__ norm_w,
@@ -103,10 +106,10 @@ __global__ void k_head_rmsnorm_rope_f32(float* __restrict__ vec,
         const float ang = static_cast<float>(pos) * freq;
         float s, c;
         sincosf(ang, &s, &c);
-        const float x0 = vh[i];
-        const float x1 = vh[i + half];
-        vh[i]        = x0 * c - x1 * s;
-        vh[i + half] = x0 * s + x1 * c;
+        const float x0 = vh[2 * i];
+        const float x1 = vh[2 * i + 1];
+        vh[2 * i]     = x0 * c - x1 * s;
+        vh[2 * i + 1] = x0 * s + x1 * c;
     }
 }
 
@@ -355,4 +358,5 @@ __global__ void k_mxfp4_gemv_f32(const uint8_t* __restrict__ packed,
     if (lane == 0) y[row] = sum;
 }
 
+}  // namespace
 }  // namespace strata::ergo::cuda
