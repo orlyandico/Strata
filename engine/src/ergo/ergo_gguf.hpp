@@ -268,6 +268,15 @@ inline void dequant_row(const GgufTensor& t, int64_t row, float* y) {
         case GT_F32: std::memcpy(y, src, static_cast<size_t>(n) * 4); return;
         case GT_F16: for (int i = 0; i < n; ++i) { uint16_t h; std::memcpy(&h, src + 2 * i, 2); y[i] = gguf_f16_to_f32(h); } return;
         case GT_Q4_K: dequant_row_q4_K(src, y, n); return;
+        case GT_BF16: for (int i = 0; i < n; ++i) { uint16_t h; std::memcpy(&h, src + 2 * i, 2); const uint32_t f = static_cast<uint32_t>(h) << 16; std::memcpy(&y[i], &f, 4); } return;
+        case GT_Q8_0:
+            for (int b = 0; b < n / 32; ++b) {
+                uint16_t dh; std::memcpy(&dh, src + 34 * b, 2);
+                const float d = gguf_f16_to_f32(dh);
+                const int8_t* q = reinterpret_cast<const int8_t*>(src + 34 * b + 2);
+                for (int l = 0; l < 32; ++l) y[32 * b + l] = d * q[l];
+            }
+            return;
         default: throw std::runtime_error("dequant_row: type " + std::to_string(t.type) + " not handled for " + t.name);
     }
 }

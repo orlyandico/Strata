@@ -26,6 +26,7 @@ struct ErgoGgufOpts {
     uint64_t expert_vram_mib = 0;        // per card; 0: all VRAM left after the trunk, KV and scratch (minus reserve_mib)
     uint64_t reserve_mib     = 768;      // per card
     int      io_threads      = 8;        // parallel expert reads from the mapping
+    std::string draft_path;              // DSpark drafter GGUF (Ergo-dspark, llama.cpp arch "dflash"); empty: none
 };
 
 struct ErgoGgufStats {
@@ -47,7 +48,19 @@ public:
     ErgoGgufCudaEngine& operator=(const ErgoGgufCudaEngine&) = delete;
 
     bool init(const ErgoGguf& g, const ErgoConfig& cfg, const ErgoGgufOpts& opts, std::string& err);
+    static constexpr int kMaxBatch = 16;
+
     bool forward_token(int token_id, int pos, std::vector<float>& logits, std::string& err);
+    // n (<= kMaxBatch) tokens at pos..pos+n-1 in one pass, each layer reading the experts they chose once; logits n x vocab
+    bool forward_batch(const int* tokens, int n, int pos, std::vector<float>& logits, std::string& err);
+
+    // speculative decoding with the DSpark drafter (opts.draft_path)
+    bool has_drafter() const;
+    // the first n tokens of the last forward_batch are kept: they become the drafter's context
+    bool draft_commit(int n, std::string& err);
+    // up to n_max tokens to follow id_last (at pos, not yet run through the target); stops where the confidence head
+    // falls below p_min (0: no cut)
+    bool draft(int id_last, int pos, int n_max, float p_min, std::vector<int>& out, std::string& err);
     ErgoGgufStats stats() const;
 
 private:

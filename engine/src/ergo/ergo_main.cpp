@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <numeric>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -55,6 +56,9 @@ void print_usage(const char* prog) {
         "  --rope-theta <f>        RoPE base (default: the file's ergo.rope.freq_base, else 1e6 as in Ergo's config.json)\n"
         "  --expert-vram-mib <N>   cap on the VRAM expert cache (default: all VRAM left)\n"
         "  --io-threads <N>        parallel expert reads (default: 8)\n"
+        "  --draft <gguf>          DSpark drafter (Firworks/Ergo-dspark-GGUF) for speculative decoding, greedy\n"
+        "  --draft-max <N>         most draft tokens per step (default: 7, at most 15)\n"
+        "  --draft-p-min <p>       stop a draft where its confidence head falls below p (default: 0, no cut)\n"
         "  --top <N>               print the N best tokens with log-probs at every generated position (default: 0)\n"
         "  --devices <a,b,...>     cards to split the layers over (default: all visible; --device N picks one)\n"
         "  (also --tokens, --max-tokens, --dump-logits, --ctx (default 4096 here))\n",
@@ -133,7 +137,8 @@ int run_self_test() {
 
 #ifdef STRATA_ERGO_GGUF
 int run_gguf(const std::string& path, const std::string& tokens_str, int max_tokens, const std::string& dump_path,
-             float rope_theta, int ctx, const std::string& devices, uint64_t expert_vram_mib, int io_threads, int top_n) {
+             float rope_theta, int ctx, const std::string& devices, uint64_t expert_vram_mib, int io_threads, int top_n,
+             const std::string& draft_path, int draft_max, float draft_p_min) {
     using namespace strata::ergo;
     ErgoGguf g;
     ErgoConfig cfg{};
@@ -155,6 +160,7 @@ int run_gguf(const std::string& path, const std::string& tokens_str, int max_tok
     o.max_seq_len = ctx;
     o.expert_vram_mib = expert_vram_mib;
     o.io_threads = io_threads;
+    o.draft_path = draft_path;
     ErgoGgufCudaEngine eng;
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
@@ -168,45 +174,85 @@ int run_gguf(const std::string& path, const std::string& tokens_str, int max_tok
 
     std::vector<int> prompt = parse_tokens(tokens_str);
     if (prompt.empty()) prompt.push_back(cfg.bos_token_id);
+    const int V = cfg.vocab_size, B = ErgoGgufCudaEngine::kMaxBatch;
     std::vector<float> logits;
     int pos = 0;
-    auto step = [&](int tok, const char* what) -> bool {
-        if (!eng.forward_token(tok, pos, logits, err)) {
-            std::fprintf(stderr, "forward failed at position %d: %s\n", pos, err.c_str());
-            return false;
-        }
+    auto report = [&](const char* what, int n) {
         const auto st = eng.stats();
-        std::printf("%s pos %d token %d: %.1f ms (expert reads %.1f ms), experts hit %llu / miss %llu\n", what, pos, tok, st.last_ms,
-                    st.last_io_ms, static_cast<unsigned long long>(st.last_hits), static_cast<unsigned long long>(st.last_misses));
+        std::printf("%s pos %d, %d token%s: %.1f ms (expert reads %.1f ms), experts hit %llu / miss %llu\n", what, pos, n, n == 1 ? "" : "s",
+                    st.last_ms, st.last_io_ms, static_cast<unsigned long long>(st.last_hits), static_cast<unsigned long long>(st.last_misses));
         std::fflush(stdout);
-        ++pos;
-        return true;
     };
-    for (int t : prompt) if (!step(t, "prompt")) return 1;
-    std::vector<int> out;
-    for (int gi = 0; gi < max_tokens; ++gi) {
-        const int best = static_cast<int>(std::max_element(logits.begin(), logits.end()) - logits.begin());
-        if (top_n > 0) {
-            const float mx = logits[static_cast<size_t>(best)];
-            double z = 0.0;
-            for (float v : logits) z += std::exp(static_cast<double>(v - mx));
-            std::vector<int> idx(logits.size());
-            for (size_t i = 0; i < idx.size(); ++i) idx[i] = static_cast<int>(i);
-            std::partial_sort(idx.begin(), idx.begin() + top_n, idx.end(), [&](int a, int b) { return logits[static_cast<size_t>(a)] > logits[static_cast<size_t>(b)]; });
-            std::printf("top[%d]:", gi);
-            for (int k = 0; k < top_n; ++k) {
-                std::printf(" %d(%.3f)", idx[static_cast<size_t>(k)], static_cast<double>(logits[static_cast<size_t>(idx[static_cast<size_t>(k)])] - mx) - std::log(z));
-            }
-            std::printf("\n");
+    // the prompt, B tokens per pass
+    for (size_t b = 0; b < prompt.size(); b += static_cast<size_t>(B)) {
+        const int n = static_cast<int>(std::min(prompt.size() - b, static_cast<size_t>(B)));
+        if (!eng.forward_batch(prompt.data() + b, n, pos, logits, err) || !eng.draft_commit(n, err)) {
+            std::fprintf(stderr, "prompt failed at position %d: %s\n", pos, err.c_str());
+            return 1;
         }
-        out.push_back(best);
-        std::printf("gen[%d]: token_id=%d\n", gi, best);
-        if (best == cfg.eos_token_id) break;
-        if (gi + 1 < max_tokens && !step(best, "gen")) return 1;
+        report("prompt", n);
+        pos += n;
     }
+    auto argmax = [&](const float* lg) { return static_cast<int>(std::max_element(lg, lg + V) - lg); };
+    auto print_top = [&](const float* lg, size_t gi) {
+        if (top_n <= 0) return;
+        const float mx = *std::max_element(lg, lg + V);
+        double z = 0.0;
+        for (int v = 0; v < V; ++v) z += std::exp(static_cast<double>(lg[v] - mx));
+        std::vector<int> idx(static_cast<size_t>(V));
+        std::iota(idx.begin(), idx.end(), 0);
+        std::partial_sort(idx.begin(), idx.begin() + top_n, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+        std::printf("top[%zu]:", gi);
+        for (int k = 0; k < top_n; ++k) std::printf(" %d(%.3f)", idx[static_cast<size_t>(k)], static_cast<double>(lg[idx[static_cast<size_t>(k)]] - mx) - std::log(z));
+        std::printf("\n");
+    };
+
+    // decode: [last token, drafts...] through the target, keep the drafts it agrees with plus its own next token
+    const float* last = logits.data() + logits.size() - static_cast<size_t>(V);
+    std::vector<int> out{argmax(last)}, drafts, batch;
+    print_top(last, 0);
+    std::printf("gen[0]: token_id=%d\n", out[0]);
+    int steps = 0, n_drafted = 0, n_accepted = 0;
+    const auto tg0 = std::chrono::steady_clock::now();
+    while (static_cast<int>(out.size()) < max_tokens && out.back() != cfg.eos_token_id) {
+        const auto td = std::chrono::steady_clock::now();
+        if (eng.has_drafter() && !eng.draft(out.back(), pos, std::min({draft_max, B - 1, max_tokens - static_cast<int>(out.size())}), draft_p_min, drafts, err)) {
+            std::fprintf(stderr, "draft failed at position %d: %s\n", pos, err.c_str());
+            return 1;
+        }
+        const double draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count();
+        batch.assign(1, out.back());
+        batch.insert(batch.end(), drafts.begin(), drafts.end());
+        if (!eng.forward_batch(batch.data(), static_cast<int>(batch.size()), pos, logits, err)) {
+            std::fprintf(stderr, "forward failed at position %d: %s\n", pos, err.c_str());
+            return 1;
+        }
+        int a = 0;
+        for (size_t i = 0; i <= drafts.size(); ++i) {
+            const float* lg = logits.data() + i * static_cast<size_t>(V);
+            const int tok = argmax(lg);
+            print_top(lg, out.size());
+            out.push_back(tok);
+            std::printf("gen[%zu]: token_id=%d%s\n", out.size() - 1, tok, i < drafts.size() && drafts[i] == tok ? " (drafted)" : "");
+            if (i == drafts.size() || drafts[i] != tok || tok == cfg.eos_token_id || static_cast<int>(out.size()) >= max_tokens) break;
+            ++a;
+        }
+        if (!eng.draft_commit(a + 1, err)) {
+            std::fprintf(stderr, "draft commit failed: %s\n", err.c_str());
+            return 1;
+        }
+        char what[96];
+        std::snprintf(what, sizeof(what), "step (draft %.0f ms, %d drafted, %d kept)", draft_ms, static_cast<int>(drafts.size()), a);
+        report(what, static_cast<int>(batch.size()));
+        ++steps; n_drafted += static_cast<int>(drafts.size()); n_accepted += a;
+        pos += a + 1;
+    }
+    const double gen_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
     std::printf("generated:");
     for (int t : out) std::printf(" %d", t);
     s = eng.stats();
+    std::printf("\n%zu tokens after the first in %.1f s (%.3f tok/s), %d steps", out.size() - 1, gen_s, (out.size() - 1) / std::max(gen_s, 1e-9), steps);
+    if (eng.has_drafter()) std::printf(", drafts %d tokens, %d kept (%.0f%%)", n_drafted, n_accepted, n_drafted ? 100.0 * n_accepted / n_drafted : 0.0);
     std::printf("\nexpert cache: %llu hits, %llu misses (%llu not cached)\n", static_cast<unsigned long long>(s.hits),
                 static_cast<unsigned long long>(s.misses), static_cast<unsigned long long>(s.bypass));
     if (!dump_path.empty()) {
@@ -233,7 +279,9 @@ int main(int argc, char** argv) {
     std::string gguf_path;
     float rope_theta_override = 0.0f;
     uint64_t expert_vram_mib = 0;
-    int io_threads = 8, top_n = 0;
+    int io_threads = 8, top_n = 0, draft_max = 7;
+    float draft_p_min = 0.0f;
+    std::string draft_path;
     bool ctx_given = false, device_given = false;
     std::string devices_str;
 
@@ -262,6 +310,9 @@ int main(int argc, char** argv) {
         else if (a == "--expert-vram-mib") expert_vram_mib = std::strtoull(need("--expert-vram-mib"), nullptr, 10);
         else if (a == "--io-threads") io_threads = std::atoi(need("--io-threads"));
         else if (a == "--top") top_n = std::atoi(need("--top"));
+        else if (a == "--draft") draft_path = need("--draft");
+        else if (a == "--draft-max") draft_max = std::atoi(need("--draft-max"));
+        else if (a == "--draft-p-min") draft_p_min = static_cast<float>(std::atof(need("--draft-p-min")));
         else if (a == "--lm-head-chunk") opts.lm_head_chunk = std::atoi(need("--lm-head-chunk"));
         else if (a == "--dense-ffn-chunk") opts.dense_ffn_chunk = std::atoi(need("--dense-ffn-chunk"));
         else if (a == "--device") { opts.device_id = std::atoi(need("--device")); device_given = true; }
@@ -287,7 +338,8 @@ int main(int argc, char** argv) {
 #ifdef STRATA_ERGO_GGUF
         return run_gguf(gguf_path, tokens_str, max_tokens, dump_logits_path, rope_theta_override,
                         ctx_given ? opts.max_seq_len : 4096,
-                        device_given ? std::to_string(opts.device_id) : devices_str, expert_vram_mib, io_threads, top_n);
+                        device_given ? std::to_string(opts.device_id) : devices_str, expert_vram_mib, io_threads, top_n,
+                        draft_path, draft_max, draft_p_min);
 #else
         std::fprintf(stderr, "GGUF mode needs a CUDA build on Linux or macOS\n");
         return 1;
